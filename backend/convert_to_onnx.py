@@ -16,6 +16,18 @@ utile : les couches de prétraitement intégrées à EfficientNet (Rescaling,
 Normalization) sont tracées et figées en constantes dans le graphe, ce qui évite
 l'erreur classique de tf2onnx sur ces couches.
 
+Dependances (build uniquement, PAS au runtime)
+---------------------------------------------
+Ce script a besoin de tensorflow, keras et tf2onnx, qui ne figurent
+volontairement plus dans requirements.txt : le serveur n'utilise plus
+qu'onnxruntime. tf2onnx exige en outre protobuf~=3.20, alors que
+google-generativeai exige protobuf>=4.25.8. Les deux ne cohabitent pas.
+
+Pour relancer une conversion :
+    pip install tf2onnx==1.16.1 protobuf==3.20.3   # avant
+    python convert_to_onnx.py
+    pip install protobuf==4.25.9                   # apres, pour Gemini
+
 Usage :
     python convert_to_onnx.py            # convertit tous les .keras de models/
     python convert_to_onnx.py --opset 13
