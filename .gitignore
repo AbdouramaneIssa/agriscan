@@ -11,3 +11,6 @@ frontend/dist/
 
 # Logs
 *.log
+
+# Modeles Keras d origine : conserves en local, non publies (voir models/*.onnx)
+backend/models/*.keras
