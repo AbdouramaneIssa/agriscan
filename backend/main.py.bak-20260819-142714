@@ -1,0 +1,844 @@
+"""
+Backend FastAPI — AgriScan : Diagnostic des maladies du Maïs & du Manioc par IA
+Routes : /health, /predict/auto, /predict/valide/{culture}, /predict/mais, /predict/manioc, /chat, /rapport/envoyer
+Modèles : EfficientNetB0 (transfer learning) — un par culture.
+
+Pipeline de diagnostic :
+    1. Gemini Vision identifie la culture : maïs / manioc / autre
+    2. Si "autre" (ou culture non fiable)  -> image non prise en charge
+    3. Si maïs/manioc -> routage vers le modèle EfficientNet correspondant
+       + filet de sécurité par seuil de confiance (entre maladies)
+"""
+
+import os
+import io
+import json
+import smtplib
+import logging
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.base import MIMEBase
+from email import encoders
+from datetime import datetime
+from typing import Optional
+
+import numpy as np
+from PIL import Image
+
+import keras
+from keras.applications.efficientnet import preprocess_input
+
+from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+import google.generativeai as genai
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import cm
+from reportlab.lib import colors
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable, ListFlowable, ListItem
+
+from dotenv import load_dotenv
+
+# ─────────────────────────────────────────────
+# Configuration du logging
+# ─────────────────────────────────────────────
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ─────────────────────────────────────────────
+# Application FastAPI
+# ─────────────────────────────────────────────
+app = FastAPI(
+    title="API AgriScan — Diagnostic des cultures",
+    description="Backend de détection des maladies foliaires du Maïs et du Manioc + Assistant IA",
+    version="1.1.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],          # En production : remplacer par l'URL exacte du frontend
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ─────────────────────────────────────────────
+# Variables d'environnement
+# ─────────────────────────────────────────────
+load_dotenv()
+
+GEMINI_API_KEY     = os.getenv("GEMINI_API_KEY", "")
+GMAIL_ADDRESS      = os.getenv("GMAIL_ADDRESS", "")
+GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
+
+# ─────────────────────────────────────────────
+# Constantes
+# ─────────────────────────────────────────────
+IMG_SIZE   = 224
+MODELS_DIR = "./models"
+
+# Seuils de confiance (filet ENTRE maladies). Le hors-sujet (image qui n'est pas
+# une feuille de la culture) est filtré EN AMONT par Gemini Vision.
+SEUIL_MAIS   = 0.70
+SEUIL_MANIOC = 0.70
+
+# Seuil de confiance minimal exigé de Gemini pour accepter la culture détectée.
+SEUIL_DETECTION_CULTURE = 0.60
+
+# Classes réelles des modèles réentraînés (SANS "Foreign Object")
+CLASS_NAMES_MAIS = ['0_Blight', '1_Common_Rust', '2_Gray_Leaf_Spot', '3_Healthy']
+
+CLASS_NAMES_MANIOC = ['0_Bacterial_Blight', '1_Brown_Streak_Disease', '2_Green_Mottle',
+                      '3_Healthy', '4_Mosaic_Disease']
+
+# ─────────────────────────────────────────────
+# Base de connaissances agronomiques
+# ─────────────────────────────────────────────
+INFOS_MAIS = {
+    0: {
+        "titre": "Brûlure des feuilles (Helminthosporiose / Northern Leaf Blight)",
+        "agent": "Champignon Exserohilum turcicum",
+        "description": "Maladie fongique fréquente du maïs en climat humide. Elle se traduit par de longues lésions "
+                       "nécrotiques en forme de cigare, gris-vert puis brunes, qui réduisent la surface photosynthétique.",
+        "symptomes": [
+            "Lésions allongées (3 à 15 cm) en forme de cigare, gris-vert à brun",
+            "Apparition d'abord sur les feuilles basses puis montée vers le haut",
+            "Dessèchement des feuilles fortement atteintes",
+        ],
+        "recommandations": [
+            "Éliminer et brûler les résidus de culture infectés après récolte",
+            "Pratiquer la rotation culturale (2 à 3 ans sans maïs sur la parcelle)",
+            "Semer des variétés tolérantes/résistantes adaptées à la zone",
+            "En cas de forte pression, appliquer un fongicide à base de triazole ou strobilurine",
+            "Éviter les semis trop denses pour favoriser l'aération du feuillage",
+        ],
+        "gravite": "Élevée",
+        "couleur": "#d97706",
+    },
+    1: {
+        "titre": "Rouille commune du maïs",
+        "agent": "Champignon Puccinia sorghi",
+        "description": "Maladie fongique reconnaissable à ses pustules brun-rouille sur les deux faces de la feuille. "
+                       "Une forte infestation affaiblit la plante et réduit le remplissage des grains.",
+        "symptomes": [
+            "Petites pustules poudreuses brun-rougeâtre sur les deux faces des feuilles",
+            "Pustules devenant noires en fin de cycle",
+            "Jaunissement et dessèchement prématuré du feuillage",
+        ],
+        "recommandations": [
+            "Privilégier des hybrides résistants à la rouille",
+            "Semer tôt pour échapper aux pics d'humidité favorables au champignon",
+            "Surveiller régulièrement et traiter au fongicide dès l'apparition des premières pustules",
+            "Éliminer les graminées hôtes alternatives autour de la parcelle",
+        ],
+        "gravite": "Modérée",
+        "couleur": "#ea580c",
+    },
+    2: {
+        "titre": "Cercosporiose (Tache grise / Gray Leaf Spot)",
+        "agent": "Champignon Cercospora zeae-maydis",
+        "description": "Maladie fongique caractérisée par des taches rectangulaires grises délimitées par les nervures. "
+                       "Très dommageable en monoculture et semis direct, elle peut entraîner de fortes pertes de rendement.",
+        "symptomes": [
+            "Taches rectangulaires gris-brun, allongées le long des nervures",
+            "Lésions qui fusionnent et brûlent de larges zones de la feuille",
+            "Sénescence accélérée et verse possible des tiges",
+        ],
+        "recommandations": [
+            "Rotation culturale et enfouissement/élimination des résidus de maïs",
+            "Choisir des variétés résistantes à la cercosporiose",
+            "Éviter la monoculture et le semis direct répété sur une même parcelle",
+            "Application de fongicide (strobilurine + triazole) au stade clé si pression élevée",
+        ],
+        "gravite": "Élevée",
+        "couleur": "#dc2626",
+    },
+    3: {
+        "titre": "Feuille saine",
+        "agent": "—",
+        "description": "Aucune maladie détectée sur la feuille analysée. La plante présente un feuillage sain.",
+        "symptomes": [
+            "Feuillage vert homogène, sans lésions ni taches",
+            "Bon développement végétatif",
+        ],
+        "recommandations": [
+            "Poursuivre une fertilisation équilibrée (azote, phosphore, potassium)",
+            "Maintenir un suivi régulier (scouting) pour détecter toute apparition de maladie",
+            "Assurer un bon désherbage et une irrigation maîtrisée",
+            "Respecter les bonnes pratiques de rotation culturale",
+        ],
+        "gravite": "Aucune",
+        "couleur": "#16a34a",
+    },
+}
+
+INFOS_MANIOC = {
+    0: {
+        "titre": "Bactériose du manioc (Cassava Bacterial Blight — CBB)",
+        "agent": "Bactérie Xanthomonas axonopodis pv. manihotis",
+        "description": "Maladie bactérienne grave transmise par les boutures et la pluie. Elle provoque taches angulaires, "
+                       "flétrissement, exsudats gommeux et dépérissement des tiges.",
+        "symptomes": [
+            "Taches angulaires translucides puis brunes, limitées par les nervures",
+            "Flétrissement des feuilles et dessèchement (« blight »)",
+            "Exsudats gommeux sur les pétioles et tiges, chancres et dépérissement",
+        ],
+        "recommandations": [
+            "Utiliser exclusivement des boutures saines issues de plants indemnes",
+            "Arracher et détruire (brûler) les plants malades pour limiter la propagation",
+            "Pratiquer la rotation et la jachère, éviter de replanter au même endroit",
+            "Désinfecter les outils de coupe ; éviter les travaux par temps humide",
+            "Planter des variétés tolérantes recommandées localement",
+        ],
+        "gravite": "Élevée",
+        "couleur": "#d97706",
+    },
+    1: {
+        "titre": "Maladie des stries brunes du manioc (Cassava Brown Streak Disease — CBSD)",
+        "agent": "Virus (Cassava brown streak virus) — transmis par mouche blanche (Bemisia tabaci)",
+        "description": "Maladie virale très destructrice : les symptômes foliaires sont discrets mais elle provoque "
+                       "une nécrose brune des racines tubéreuses qui les rend impropres à la consommation.",
+        "symptomes": [
+            "Chlorose en plages le long des nervures secondaires des feuilles",
+            "Stries brunes sur les tiges",
+            "Nécrose brune liégeuse à l'intérieur des racines (dégât majeur)",
+        ],
+        "recommandations": [
+            "Planter des variétés résistantes/tolérantes au CBSD",
+            "Utiliser du matériel de plantation certifié sain",
+            "Lutter contre la mouche blanche (vecteur) et éliminer les plants infectés",
+            "Récolter tôt pour limiter la nécrose racinaire",
+            "Éviter de diffuser des boutures issues de champs atteints",
+        ],
+        "gravite": "Très élevée",
+        "couleur": "#b91c1c",
+    },
+    2: {
+        "titre": "Marbrure verte du manioc (Cassava Green Mottle — CGM)",
+        "agent": "Virus (Cassava green mottle virus)",
+        "description": "Maladie virale provoquant une marbrure et une déformation du feuillage, surtout sur les jeunes "
+                       "feuilles. Souvent les nouvelles pousses récupèrent, mais la croissance peut être ralentie.",
+        "symptomes": [
+            "Marbrure verte claire/foncée et taches sur les jeunes feuilles",
+            "Déformation, enroulement et réduction du limbe foliaire",
+            "Rabougrissement des jeunes pousses",
+        ],
+        "recommandations": [
+            "Sélectionner des boutures sur des plants sains et vigoureux",
+            "Éliminer les plants symptomatiques observés au champ",
+            "Maintenir une bonne hygiène culturale et désinfecter les outils",
+            "Surveiller les jeunes plants, période la plus sensible",
+        ],
+        "gravite": "Modérée",
+        "couleur": "#ea580c",
+    },
+    3: {
+        "titre": "Feuille saine",
+        "agent": "—",
+        "description": "Aucune maladie détectée sur la feuille analysée. Le plant de manioc présente un feuillage sain.",
+        "symptomes": [
+            "Feuilles vertes bien découpées, sans marbrure ni taches",
+            "Croissance normale des pousses",
+        ],
+        "recommandations": [
+            "Poursuivre un entretien régulier (désherbage, buttage)",
+            "Continuer à utiliser des boutures saines pour les prochaines plantations",
+            "Surveiller la présence de mouches blanches (vecteurs de virus)",
+            "Maintenir une fertilisation adaptée au sol",
+        ],
+        "gravite": "Aucune",
+        "couleur": "#16a34a",
+    },
+    4: {
+        "titre": "Mosaïque africaine du manioc (Cassava Mosaic Disease — CMD)",
+        "agent": "Géminivirus (Cassava mosaic virus) — transmis par mouche blanche et boutures",
+        "description": "Maladie virale la plus répandue sur le manioc en Afrique. Elle réduit fortement la photosynthèse "
+                       "et le rendement en racines par une mosaïque jaune et une déformation marquée des feuilles.",
+        "symptomes": [
+            "Mosaïque jaune/vert pâle marquée sur les feuilles",
+            "Déformation, gaufrage et réduction de la taille du limbe",
+            "Rabougrissement général de la plante, faible tubérisation",
+        ],
+        "recommandations": [
+            "Planter des variétés résistantes au CMD (priorité n°1)",
+            "Utiliser uniquement des boutures saines et certifiées",
+            "Arracher et détruire systématiquement les plants infectés (roguing)",
+            "Contrôler les populations de mouches blanches",
+            "Éviter d'échanger des boutures issues de parcelles malades",
+        ],
+        "gravite": "Très élevée",
+        "couleur": "#b91c1c",
+    },
+}
+
+CONFIG_CULTURES = {
+    "mais": {
+        "nom": "Maïs",
+        "class_names": CLASS_NAMES_MAIS,
+        "seuil": SEUIL_MAIS,
+        "infos": INFOS_MAIS,
+    },
+    "manioc": {
+        "nom": "Manioc",
+        "class_names": CLASS_NAMES_MANIOC,
+        "seuil": SEUIL_MANIOC,
+        "infos": INFOS_MANIOC,
+    },
+}
+
+# ─────────────────────────────────────────────
+# Chargement des modèles au démarrage
+# ─────────────────────────────────────────────
+logger.info("Chargement des modèles en mémoire...")
+
+try:
+    modele_mais = keras.models.load_model(f"{MODELS_DIR}/module_mais_efficientnet_final.keras")
+    logger.info("✅ Modèle Maïs EfficientNet chargé")
+except Exception as e:
+    logger.error(f"❌ Modèle Maïs : {e}")
+    modele_mais = None
+
+try:
+    modele_manioc = keras.models.load_model(f"{MODELS_DIR}/module_manioc_efficientnet_final.keras")
+    logger.info("✅ Modèle Manioc EfficientNet chargé")
+except Exception as e:
+    logger.error(f"❌ Modèle Manioc : {e}")
+    modele_manioc = None
+
+MODELES = {"mais": modele_mais, "manioc": modele_manioc}
+
+# ─────────────────────────────────────────────
+# Gemini — Assistant agronomique (chatbot) + détection de culture (vision)
+# ─────────────────────────────────────────────
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
+
+    gemini_model = genai.GenerativeModel(
+        model_name="gemini-2.5-flash",
+        system_instruction=(
+            "Tu es AgriBot, un assistant agronomique spécialisé dans la culture du maïs et du manioc en Afrique. "
+            "Tu aides les agriculteurs et techniciens agricoles à comprendre les maladies des plantes, à interpréter "
+            "les résultats de diagnostics automatisés, et à appliquer des pratiques culturales adaptées. "
+            "Réponds toujours en français, de façon claire, concrète et accessible à un agriculteur de terrain. "
+            "Donne des conseils pratiques (lutte, prévention, variétés résistantes, bonnes pratiques). "
+            "Si une question sort du champ agricole, redirige poliment vers le sujet principal."
+        ),
+    )
+
+    # Modèle de vision dédié à l'identification de la culture (instruction neutre)
+    gemini_vision = genai.GenerativeModel(model_name="gemini-2.5-flash")
+
+    logger.info("✅ Gemini configuré (AgriBot + détection de culture)")
+else:
+    gemini_model = None
+    gemini_vision = None
+    logger.warning("⚠️ GEMINI_API_KEY manquante — chatbot et détection de culture désactivés")
+
+logger.info("Initialisation terminée. Serveur prêt.")
+
+# ─────────────────────────────────────────────
+# Schémas Pydantic
+# ─────────────────────────────────────────────
+class MessageChat(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+    contexte: Optional[str] = Field(None, description="Contexte du dernier diagnostic")
+    historique: Optional[list] = Field(default=[], description="Historique de la conversation")
+
+
+class DonneesRapport(BaseModel):
+    nom_agriculteur: str = "Agriculteur"
+    email: str
+    culture: str                      # 'mais' ou 'manioc'
+    date_analyse: str
+    resultat: dict                    # résultat renvoyé par /predict/...
+    localisation: Optional[str] = None
+
+
+# ─────────────────────────────────────────────
+# Détection de la culture par Gemini Vision
+# ─────────────────────────────────────────────
+PROMPT_DETECTION_CULTURE = """Tu es un système de vision agronomique. Analyse cette image et détermine
+quelle plante y figure, parmi UNIQUEMENT ces possibilités :
+
+- "mais"   : feuille ou plante de maïs (Zea mays) — feuilles longues, rubanées, nervures parallèles
+- "manioc" : feuille ou plante de manioc (Manihot esculenta) — feuilles palmées à lobes profonds (en forme de main)
+- "autre"  : toute autre chose (autre plante, personne, animal, objet, paysage, image floue/illisible, etc.)
+
+Réponds STRICTEMENT au format JSON, sans texte autour, sans balises Markdown :
+{"culture": "mais"|"manioc"|"autre", "confiance": <nombre entre 0 et 1>, "raison": "<courte justification en français>"}
+
+Règles :
+- Sois exigeant : ne réponds "mais" ou "manioc" que si tu es réellement sûr de reconnaître la plante.
+- Au moindre doute, si la plante n'est pas clairement du maïs ou du manioc, réponds "autre".
+- "confiance" reflète ta certitude sur la culture identifiée."""
+
+
+def _extraire_json(texte: str) -> dict:
+    """Extrait le premier objet JSON d'une réponse Gemini, même si entourée de texte ou de balises."""
+    txt = texte.strip()
+    if txt.startswith("```"):
+        txt = txt.strip("`")
+        if txt.lstrip().lower().startswith("json"):
+            txt = txt.lstrip()[4:]
+    debut = txt.find("{")
+    fin   = txt.rfind("}")
+    if debut != -1 and fin != -1 and fin > debut:
+        txt = txt[debut:fin + 1]
+    return json.loads(txt)
+
+
+def detecter_culture(image: Image.Image) -> dict:
+    """
+    Interroge Gemini Vision pour identifier la culture présente sur l'image.
+    Retourne : {"culture": "mais"|"manioc"|"autre", "confiance": float, "raison": str}
+    En cas d'échec, renvoie "autre" par précaution.
+    """
+    if gemini_vision is None:
+        return {"culture": "autre", "confiance": 0.0,
+                "raison": "Service de détection indisponible (clé API manquante)."}
+    try:
+        response = gemini_vision.generate_content([PROMPT_DETECTION_CULTURE, image])
+        data = _extraire_json(response.text)
+
+        culture = str(data.get("culture", "autre")).strip().lower()
+        if culture not in ("mais", "manioc", "autre"):
+            culture = "autre"
+        try:
+            confiance = float(data.get("confiance", 0.0))
+        except (TypeError, ValueError):
+            confiance = 0.0
+        confiance = max(0.0, min(1.0, confiance))
+
+        return {"culture": culture, "confiance": confiance, "raison": str(data.get("raison", "")).strip()}
+    except Exception as e:
+        logger.error(f"Erreur détection culture (Gemini) : {e}")
+        return {"culture": "autre", "confiance": 0.0,
+                "raison": "Impossible d'analyser l'image pour le moment."}
+
+
+# ─────────────────────────────────────────────
+# Prédiction de la maladie (filet de sécurité par seuil de confiance)
+# ─────────────────────────────────────────────
+def _preparer_image(image: Image.Image) -> np.ndarray:
+    """Redimensionne et prétraite une image PIL pour EfficientNet."""
+    img = image.convert("RGB").resize((IMG_SIZE, IMG_SIZE))
+    arr = np.array(img, dtype=np.float32)
+    arr = preprocess_input(arr)
+    return np.expand_dims(arr, axis=0)
+
+
+def predire_maladie(image: Image.Image, culture: str) -> dict:
+    """
+    Prédit la maladie foliaire pour une image DÉJÀ identifiée comme appartenant
+    à la culture donnée. Seul filet ici : le seuil de confiance entre maladies.
+    """
+    cfg    = CONFIG_CULTURES[culture]
+    modele = MODELES[culture]
+
+    arr = _preparer_image(image)
+    proba     = modele.predict(arr, verbose=0)[0]
+    classe    = int(np.argmax(proba))
+    confiance = float(proba[classe])
+
+    if confiance < cfg["seuil"]:
+        return {
+            "valide": False,
+            "culture": cfg["nom"],
+            "message": "Confiance insuffisante pour établir un diagnostic fiable. "
+                       "Merci de fournir une photo plus nette de la feuille.",
+            "confiance": round(confiance * 100, 1),
+        }
+
+    infos = cfg["infos"][classe]
+    return {
+        "valide": True,
+        "culture": cfg["nom"],
+        "classe": classe,
+        "saine": infos["gravite"] == "Aucune",
+        "maladie": infos["titre"],
+        "confiance": round(confiance * 100, 1),
+        "infos": infos,
+        "toutes_probabilites": {
+            cfg["class_names"][i]: round(float(p) * 100, 1)
+            for i, p in enumerate(proba)
+        },
+    }
+
+
+# ─────────────────────────────────────────────
+# Génération du rapport PDF
+# ─────────────────────────────────────────────
+def generer_pdf_rapport(donnees: DonneesRapport, texte_ia: str) -> bytes:
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=2*cm, leftMargin=2*cm, topMargin=2*cm, bottomMargin=2*cm)
+
+    styles = getSampleStyleSheet()
+    titre_style = ParagraphStyle('Titre', parent=styles['Title'], fontSize=18,
+                                 textColor=colors.HexColor('#15803d'), spaceAfter=6)
+    sous_titre_style = ParagraphStyle('SousTitre', parent=styles['Heading2'], fontSize=13,
+                                      textColor=colors.HexColor('#166534'), spaceBefore=12, spaceAfter=4)
+    corps_style = ParagraphStyle('Corps', parent=styles['Normal'], fontSize=10, leading=14)
+
+    r     = donnees.resultat
+    infos = r.get("infos", {})
+    contenu = []
+
+    contenu.append(Paragraph("RAPPORT DE DIAGNOSTIC PHYTOSANITAIRE", titre_style))
+    contenu.append(Paragraph("AgriScan — Détection des maladies des cultures assistée par IA", styles['Normal']))
+    contenu.append(HRFlowable(width="100%", thickness=2, color=colors.HexColor('#16a34a')))
+    contenu.append(Spacer(1, 0.4*cm))
+
+    contenu.append(Paragraph("Informations", sous_titre_style))
+    data_info = [
+        ["Agriculteur", donnees.nom_agriculteur or "—"],
+        ["Email", donnees.email],
+        ["Culture", CONFIG_CULTURES.get(donnees.culture, {}).get("nom", donnees.culture)],
+        ["Date d'analyse", donnees.date_analyse],
+    ]
+    if donnees.localisation:
+        data_info.append(["Localisation", donnees.localisation])
+    table = Table(data_info, colWidths=[5*cm, 11*cm])
+    table.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#ecfdf5')),
+        ('FONTNAME', (0, 0), (-1, -1), 'Helvetica'),
+        ('FONTSIZE', (0, 0), (-1, -1), 10),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+        ('PADDING', (0, 0), (-1, -1), 6),
+    ]))
+    contenu.append(table)
+    contenu.append(Spacer(1, 0.5*cm))
+
+    contenu.append(Paragraph("Résultat du diagnostic", sous_titre_style))
+    data_res = [
+        ["Diagnostic", infos.get("titre", r.get("maladie", "N/A"))],
+        ["Agent responsable", infos.get("agent", "—")],
+        ["Confiance du modèle", f"{r.get('confiance', 'N/A')}%"],
+        ["Gravité", infos.get("gravite", "N/A")],
+    ]
+    table_r = Table(data_res, colWidths=[5*cm, 11*cm])
+    table_r.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (0, -1), colors.HexColor('#f0fdf4')),
+        ('FONTNAME', (0, 0), (-1, -1), 'Helvetica'),
+        ('FONTSIZE', (0, 0), (-1, -1), 10),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+        ('PADDING', (0, 0), (-1, -1), 6),
+    ]))
+    contenu.append(table_r)
+    contenu.append(Spacer(1, 0.4*cm))
+
+    if infos.get("description"):
+        contenu.append(Paragraph("Description", sous_titre_style))
+        contenu.append(Paragraph(infos["description"], corps_style))
+        contenu.append(Spacer(1, 0.3*cm))
+
+    if infos.get("symptomes"):
+        contenu.append(Paragraph("Symptômes caractéristiques", sous_titre_style))
+        contenu.append(ListFlowable(
+            [ListItem(Paragraph(s, corps_style), leftIndent=8) for s in infos["symptomes"]],
+            bulletType='bullet', start='•'))
+        contenu.append(Spacer(1, 0.3*cm))
+
+    if infos.get("recommandations"):
+        contenu.append(Paragraph("Recommandations agronomiques", sous_titre_style))
+        contenu.append(ListFlowable(
+            [ListItem(Paragraph(s, corps_style), leftIndent=8) for s in infos["recommandations"]],
+            bulletType='bullet', start='•'))
+        contenu.append(Spacer(1, 0.4*cm))
+
+    if texte_ia:
+        contenu.append(HRFlowable(width="100%", thickness=1, color=colors.grey))
+        contenu.append(Spacer(1, 0.3*cm))
+        contenu.append(Paragraph("Conseils personnalisés (Assisté par IA)", sous_titre_style))
+        contenu.append(Paragraph(texte_ia.replace('\n', '<br/>'), corps_style))
+        contenu.append(Spacer(1, 0.4*cm))
+
+    contenu.append(HRFlowable(width="100%", thickness=1, color=colors.grey))
+    avert = ParagraphStyle('Avert', parent=styles['Normal'], fontSize=8, textColor=colors.grey, spaceBefore=6)
+    contenu.append(Paragraph(
+        "⚠️ Ce rapport est généré par un système d'aide à la décision assisté par intelligence artificielle. "
+        "Il ne remplace pas l'expertise d'un agronome ou d'un service de protection des végétaux. "
+        "Pour tout traitement phytosanitaire, respectez les doses homologuées et les consignes de sécurité.",
+        avert))
+
+    doc.build(contenu)
+    buffer.seek(0)
+    return buffer.read()
+
+
+def envoyer_mail_avec_pdf(email_dest: str, nom: str, pdf_bytes: bytes, culture_nom: str):
+    msg = MIMEMultipart()
+    msg['From']    = GMAIL_ADDRESS
+    msg['To']      = email_dest
+    msg['Subject'] = f"Rapport de diagnostic {culture_nom} — AgriScan — {datetime.now().strftime('%d/%m/%Y')}"
+
+    corps = f"""
+Bonjour {nom},
+
+Veuillez trouver en pièce jointe votre rapport de diagnostic phytosanitaire
+généré par AgriScan, notre système de détection des maladies des cultures assisté par IA.
+
+Ce rapport contient :
+• Le diagnostic de la feuille analysée (culture : {culture_nom})
+• Les symptômes caractéristiques de la maladie détectée
+• Des recommandations agronomiques concrètes (lutte et prévention)
+• Des conseils personnalisés rédigés par notre assistant IA
+
+⚠️ Ce rapport est un outil d'aide à la décision.
+En cas de doute, rapprochez-vous d'un agronome ou d'un service de vulgarisation agricole.
+
+Bonne culture,
+L'équipe AgriScan
+    """
+    msg.attach(MIMEText(corps, 'plain', 'utf-8'))
+
+    piece = MIMEBase('application', 'octet-stream')
+    piece.set_payload(pdf_bytes)
+    encoders.encode_base64(piece)
+    piece.add_header('Content-Disposition',
+                     f'attachment; filename="rapport_agriscan_{culture_nom.lower()}_{datetime.now().strftime("%Y%m%d")}.pdf"')
+    msg.attach(piece)
+
+    with smtplib.SMTP_SSL('smtp.gmail.com', 465) as server:
+        server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+        server.sendmail(GMAIL_ADDRESS, email_dest, msg.as_string())
+
+
+# ─────────────────────────────────────────────
+# Utilitaire : lecture + ouverture de l'image uploadée
+# ─────────────────────────────────────────────
+async def _lire_image(image: UploadFile) -> Image.Image:
+    if not image.content_type or not image.content_type.startswith("image/"):
+        raise HTTPException(status_code=422, detail="Le fichier doit être une image (JPG, PNG, etc.)")
+    try:
+        image_bytes = await image.read()
+        return Image.open(io.BytesIO(image_bytes))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=422, detail="Image illisible ou corrompue.")
+
+
+# ─────────────────────────────────────────────
+# Routes
+# ─────────────────────────────────────────────
+@app.get("/health", tags=["Système"])
+def health_check():
+    return {
+        "status": "ok",
+        "modeles": {"mais": modele_mais is not None, "manioc": modele_manioc is not None},
+        "chatbot": gemini_model is not None,
+        "detection_culture": gemini_vision is not None,
+    }
+
+
+# ---- Prédiction avec routage automatique (Gemini identifie la culture) ----
+@app.post("/predict/auto", tags=["Diagnostic"])
+async def predict_auto(image: UploadFile = File(...)):
+    """
+    Pipeline complet :
+      1. Gemini Vision identifie la culture (maïs / manioc / autre)
+      2. Si "autre" ou culture non fiable  -> image non prise en charge
+      3. Sinon  -> routage vers le modèle EfficientNet de la culture détectée
+    """
+    if gemini_vision is None:
+        raise HTTPException(status_code=503, detail="Détection de culture indisponible — clé API Gemini manquante")
+
+    img = await _lire_image(image)
+
+    detection = detecter_culture(img)
+    culture   = detection["culture"]
+    conf_det  = detection["confiance"]
+
+    if culture == "autre" or conf_det < SEUIL_DETECTION_CULTURE:
+        return {
+            "valide": False,
+            "etape": "detection_culture",
+            "type_rejet": "hors_sujet",
+            "culture_detectee": culture,
+            "confiance_detection": round(conf_det * 100, 1),
+            "message": "Image non prise en charge. AgriScan analyse uniquement les feuilles de maïs "
+                       "et de manioc. Merci de photographier une feuille de l'une de ces deux cultures.",
+            "raison": detection.get("raison", ""),
+        }
+
+    if MODELES[culture] is None:
+        raise HTTPException(status_code=503, detail=f"Modèle {culture} non disponible")
+
+    try:
+        resultat = predire_maladie(img, culture)
+    except Exception as e:
+        logger.error(f"Erreur prédiction {culture} : {e}")
+        raise HTTPException(status_code=500, detail="Erreur lors de l'analyse de l'image")
+
+    resultat["etape"] = "diagnostic"
+    resultat["culture_detectee"] = culture
+    resultat["confiance_detection"] = round(conf_det * 100, 1)
+    return resultat
+
+
+# ---- Prédiction avec culture imposée (sans appel Gemini) ----
+async def _predict_culture_imposee(image: UploadFile, culture: str):
+    if MODELES[culture] is None:
+        raise HTTPException(status_code=503, detail=f"Modèle {culture} non disponible")
+    img = await _lire_image(image)
+    try:
+        return predire_maladie(img, culture)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Erreur prédiction {culture} : {e}")
+        raise HTTPException(status_code=500, detail="Erreur lors de l'analyse de l'image")
+
+
+@app.post("/predict/mais", tags=["Diagnostic"])
+async def predict_mais(image: UploadFile = File(...)):
+    """Diagnostic maïs — culture imposée (sans détection Gemini). 4 classes + seuil de confiance."""
+    return await _predict_culture_imposee(image, "mais")
+
+
+@app.post("/predict/manioc", tags=["Diagnostic"])
+async def predict_manioc(image: UploadFile = File(...)):
+    """Diagnostic manioc — culture imposée (sans détection Gemini). 5 classes + seuil de confiance."""
+    return await _predict_culture_imposee(image, "manioc")
+
+
+# ---- Prédiction avec validation de la culture choisie par l'utilisateur ----
+@app.post("/predict/valide/{culture}", tags=["Diagnostic"])
+async def predict_valide(culture: str, image: UploadFile = File(...)):
+    """
+    Diagnostic avec garde-fou Gemini sur la culture sélectionnée dans l'interface.
+    `culture` (URL) = culture choisie : "mais" ou "manioc".
+    Attrape deux erreurs : image hors-sujet, ou culture différente de celle sélectionnée.
+    """
+    if culture not in CONFIG_CULTURES:
+        raise HTTPException(status_code=422, detail="Culture inconnue (attendu : 'mais' ou 'manioc').")
+
+    if gemini_vision is None:
+        raise HTTPException(status_code=503, detail="Détection de culture indisponible — clé API Gemini manquante")
+
+    if MODELES[culture] is None:
+        raise HTTPException(status_code=503, detail=f"Modèle {culture} non disponible")
+
+    img = await _lire_image(image)
+    nom_choisi = CONFIG_CULTURES[culture]["nom"]
+
+    detection = detecter_culture(img)
+    culture_detectee = detection["culture"]
+    conf_det = detection["confiance"]
+
+    # Cas A — ni maïs ni manioc, ou détection non fiable
+    if culture_detectee == "autre" or conf_det < SEUIL_DETECTION_CULTURE:
+        return {
+            "valide": False,
+            "etape": "detection_culture",
+            "type_rejet": "hors_sujet",
+            "culture_choisie": culture,
+            "culture_detectee": culture_detectee,
+            "confiance_detection": round(conf_det * 100, 1),
+            "message": f"Image non prise en charge. Cette photo ne semble pas être une feuille de "
+                       f"{nom_choisi.lower()}. AgriScan analyse uniquement les feuilles de maïs et de manioc.",
+            "raison": detection.get("raison", ""),
+        }
+
+    # Cas B — culture connue mais différente de celle sélectionnée
+    if culture_detectee != culture:
+        nom_detecte = CONFIG_CULTURES[culture_detectee]["nom"]
+        return {
+            "valide": False,
+            "etape": "detection_culture",
+            "type_rejet": "mauvaise_culture",
+            "culture_choisie": culture,
+            "culture_detectee": culture_detectee,
+            "confiance_detection": round(conf_det * 100, 1),
+            "message": f"Vous avez sélectionné « {nom_choisi} », mais cette image semble être "
+                       f"une feuille de « {nom_detecte} ». Sélectionnez « {nom_detecte} » puis relancez l'analyse.",
+            "raison": detection.get("raison", ""),
+        }
+
+    # Cas C — culture correcte : diagnostic
+    try:
+        resultat = predire_maladie(img, culture)
+    except Exception as e:
+        logger.error(f"Erreur prédiction {culture} : {e}")
+        raise HTTPException(status_code=500, detail="Erreur lors de l'analyse de l'image")
+
+    resultat["etape"] = "diagnostic"
+    resultat["culture_detectee"] = culture_detectee
+    resultat["confiance_detection"] = round(conf_det * 100, 1)
+    return resultat
+
+
+@app.post("/chat", tags=["Assistant IA"])
+async def chat(payload: MessageChat):
+    if gemini_model is None:
+        raise HTTPException(status_code=503, detail="Chatbot non disponible — clé API manquante")
+    try:
+        prompt_final = payload.message
+        if payload.contexte:
+            prompt_final = (
+                f"[CONTEXTE — DERNIER DIAGNOSTIC DE L'AGRICULTEUR : {payload.contexte}]\n\n"
+                f"Question : {payload.message}"
+            )
+
+        historique_gemini = []
+        for msg in (payload.historique or []):
+            if msg.get('role') in ('user', 'model') and msg.get('content'):
+                historique_gemini.append({"role": msg['role'], "parts": [msg['content']]})
+
+        chat_session = gemini_model.start_chat(history=historique_gemini)
+        response = chat_session.send_message(prompt_final)
+        return {
+            "reponse": response.text,
+            "tokens_utilises": response.usage_metadata.total_token_count if hasattr(response, 'usage_metadata') else None,
+        }
+    except Exception as e:
+        logger.error(f"Erreur chatbot Gemini : {e}")
+        raise HTTPException(status_code=500, detail="Erreur lors de la génération de la réponse")
+
+
+@app.post("/rapport/envoyer", tags=["Rapports"])
+async def envoyer_rapport(donnees: DonneesRapport):
+    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+        raise HTTPException(status_code=503, detail="Service mail non configuré")
+
+    culture_nom = CONFIG_CULTURES.get(donnees.culture, {}).get("nom", donnees.culture)
+    try:
+        if gemini_model:
+            r = donnees.resultat
+            infos = r.get("infos", {})
+            prompt = f"""
+Tu es un conseiller agricole. Rédige des conseils personnalisés, concrets et bienveillants
+pour l'agriculteur {donnees.nom_agriculteur} dont la culture de {culture_nom} a reçu ce diagnostic :
+
+- Diagnostic : {infos.get('titre', r.get('maladie'))}
+- Agent responsable : {infos.get('agent', '—')}
+- Confiance du modèle : {r.get('confiance')}%
+- Gravité : {infos.get('gravite')}
+
+Rédige (environ 180 mots, en français, ton chaleureux et pratique) :
+1. Un résumé clair de la situation en langage simple
+2. Les 2-3 actions prioritaires à mener maintenant
+3. Comment éviter que le problème ne revienne (prévention)
+Ne mets pas de titre, commence directement par le texte.
+"""
+            texte_ia = gemini_model.generate_content(prompt).text
+        else:
+            texte_ia = "Conseils automatiques indisponibles. Rapprochez-vous d'un service de vulgarisation agricole."
+
+        pdf_bytes = generer_pdf_rapport(donnees, texte_ia)
+        envoyer_mail_avec_pdf(donnees.email, donnees.nom_agriculteur or "Agriculteur", pdf_bytes, culture_nom)
+
+        return {"success": True, "message": f"Rapport envoyé avec succès à {donnees.email}"}
+
+    except smtplib.SMTPAuthenticationError:
+        raise HTTPException(status_code=503, detail="Erreur d'authentification Gmail — vérifiez le mot de passe d'application")
+    except Exception as e:
+        logger.error(f"Erreur envoi rapport : {e}")
+        raise HTTPException(status_code=500, detail=f"Erreur lors de l'envoi du rapport : {str(e)}")
+
+
+@app.get("/", tags=["Système"])
+def root():
+    return {"message": "API AgriScan — en ligne", "documentation": "/docs", "version": "1.1.0"}

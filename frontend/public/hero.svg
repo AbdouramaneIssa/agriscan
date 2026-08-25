@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#bbf7d0"/>
+      <stop offset="1" stop-color="#fef9c3"/>
+    </linearGradient>
+    <linearGradient id="hill1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4ade80"/>
+      <stop offset="1" stop-color="#16a34a"/>
+    </linearGradient>
+    <linearGradient id="hill2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#22c55e"/>
+      <stop offset="1" stop-color="#15803d"/>
+    </linearGradient>
+    <linearGradient id="hill3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#15803d"/>
+      <stop offset="1" stop-color="#14532d"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Ciel -->
+  <rect width="1200" height="700" fill="url(#sky)"/>
+  <!-- Soleil -->
+  <circle cx="940" cy="150" r="70" fill="#fde047" opacity="0.85"/>
+  <circle cx="940" cy="150" r="100" fill="#fde047" opacity="0.25"/>
+
+  <!-- Collines -->
+  <path d="M0 400 Q300 320 600 390 T1200 380 L1200 700 L0 700 Z" fill="url(#hill1)"/>
+  <path d="M0 470 Q350 410 700 470 T1200 460 L1200 700 L0 700 Z" fill="url(#hill2)"/>
+  <path d="M0 560 Q400 510 800 560 T1200 555 L1200 700 L0 700 Z" fill="url(#hill3)"/>
+
+  <!-- Rangées de cultures (champ) -->
+  <g stroke="#166534" stroke-width="3" opacity="0.4">
+    <path d="M120 700 L260 560" /><path d="M260 700 L380 560" />
+    <path d="M400 700 L500 560" /><path d="M540 700 L620 560" />
+    <path d="M700 700 L760 560" /><path d="M860 700 L900 560" />
+    <path d="M1020 700 L1040 560" />
+  </g>
+
+  <!-- Tiges de maïs stylisées -->
+  <g fill="#166534">
+    <g transform="translate(200,470)">
+      <rect x="-3" y="0" width="6" height="90" rx="3"/>
+      <path d="M0 20 q-40 -15 -55 15 q35 5 55 0 Z"/>
+      <path d="M0 40 q40 -15 55 15 q-35 5 -55 0 Z"/>
+      <path d="M0 10 q-30 -25 -40 -55 q30 18 40 55 Z"/>
+    </g>
+    <g transform="translate(520,500)">
+      <rect x="-3" y="0" width="6" height="80" rx="3"/>
+      <path d="M0 18 q40 -15 55 15 q-35 5 -55 0 Z"/>
+      <path d="M0 36 q-40 -15 -55 15 q35 5 55 0 Z"/>
+      <path d="M0 8 q30 -25 40 -55 q-30 18 -40 55 Z"/>
+    </g>
+    <g transform="translate(880,490)">
+      <rect x="-3" y="0" width="6" height="85" rx="3"/>
+      <path d="M0 20 q-40 -15 -55 15 q35 5 55 0 Z"/>
+      <path d="M0 40 q40 -15 55 15 q-35 5 -55 0 Z"/>
+    </g>
+  </g>
+</svg>

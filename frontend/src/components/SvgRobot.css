@@ -1,0 +1,36 @@
+.svg-robot {
+  filter: drop-shadow(0 8px 14px rgba(21, 128, 61, 0.25));
+  transition: transform 0.25s ease;
+}
+.svg-robot:hover { transform: scale(1.05); }
+
+/* Flottement permanent */
+@keyframes robot-float {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-7px); }
+}
+.svg-robot.float { animation: robot-float 3s ease-in-out infinite; }
+
+/* Légère bascule pendant la "marche" */
+@keyframes robot-walk {
+  0%   { transform: rotate(0deg) translateY(0); }
+  25%  { transform: rotate(-5deg) translateY(-3px); }
+  50%  { transform: rotate(0deg) translateY(0); }
+  75%  { transform: rotate(5deg) translateY(-3px); }
+  100% { transform: rotate(0deg) translateY(0); }
+}
+.svg-robot.walk { animation: robot-walk 0.5s ease-in-out infinite; }
+
+/* Clignement des yeux */
+@keyframes robot-blink {
+  0%, 92%, 100% { transform: scaleY(1); }
+  96%           { transform: scaleY(0.1); }
+}
+.svg-robot .eye { transform-origin: center; animation: robot-blink 4s infinite; }
+
+/* Antenne-feuille qui oscille */
+@keyframes leaf-sway {
+  0%, 100% { transform: rotate(-6deg); }
+  50%      { transform: rotate(6deg); }
+}
+.svg-robot .antenna-leaf { transform-origin: 60px 18px; animation: leaf-sway 2.5s ease-in-out infinite; }
