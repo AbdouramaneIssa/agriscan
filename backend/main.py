@@ -25,8 +25,7 @@ from typing import Optional
 import numpy as np
 from PIL import Image
 
-import keras
-from keras.applications.efficientnet import preprocess_input
+import onnxruntime as ort
 
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -303,16 +302,31 @@ CONFIG_CULTURES = {
 # ─────────────────────────────────────────────
 logger.info("Chargement des modèles en mémoire...")
 
+
+def _charger_modele(nom_fichier: str) -> ort.InferenceSession:
+    """Ouvre une session d'inférence ONNX Runtime sur un modèle du dossier models/."""
+    options = ort.SessionOptions()
+    # Un seul thread de calcul : sur un hébergement 512 Mo / 0,1 vCPU, les arènes
+    # mémoire par thread coûtent plus cher que le gain de latence.
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    return ort.InferenceSession(
+        f"{MODELS_DIR}/{nom_fichier}",
+        sess_options=options,
+        providers=["CPUExecutionProvider"],
+    )
+
+
 try:
-    modele_mais = keras.models.load_model(f"{MODELS_DIR}/module_mais_efficientnet_final.keras")
-    logger.info("✅ Modèle Maïs EfficientNet chargé")
+    modele_mais = _charger_modele("module_mais_efficientnet_final.onnx")
+    logger.info("✅ Modèle Maïs EfficientNet chargé (ONNX Runtime)")
 except Exception as e:
     logger.error(f"❌ Modèle Maïs : {e}")
     modele_mais = None
 
 try:
-    modele_manioc = keras.models.load_model(f"{MODELS_DIR}/module_manioc_efficientnet_final.keras")
-    logger.info("✅ Modèle Manioc EfficientNet chargé")
+    modele_manioc = _charger_modele("module_manioc_efficientnet_final.onnx")
+    logger.info("✅ Modèle Manioc EfficientNet chargé (ONNX Runtime)")
 except Exception as e:
     logger.error(f"❌ Modèle Manioc : {e}")
     modele_manioc = None
@@ -435,7 +449,10 @@ def _preparer_image(image: Image.Image) -> np.ndarray:
     """Redimensionne et prétraite une image PIL pour EfficientNet."""
     img = image.convert("RGB").resize((IMG_SIZE, IMG_SIZE))
     arr = np.array(img, dtype=np.float32)
-    arr = preprocess_input(arr)
+    # keras.applications.efficientnet.preprocess_input était appelé ici. C'est un
+    # no-op documenté (`return x`) : la normalisation est intégrée au modèle, et
+    # les couches Rescaling/Normalization ont été figées dans le graphe ONNX.
+    # Le prétraitement est donc rigoureusement identique à l'ancienne version.
     return np.expand_dims(arr, axis=0)
 
 
@@ -448,7 +465,8 @@ def predire_maladie(image: Image.Image, culture: str) -> dict:
     modele = MODELES[culture]
 
     arr = _preparer_image(image)
-    proba     = modele.predict(arr, verbose=0)[0]
+    nom_entree = modele.get_inputs()[0].name
+    proba     = modele.run(None, {nom_entree: arr})[0][0]
     classe    = int(np.argmax(proba))
     confiance = float(proba[classe])
 
