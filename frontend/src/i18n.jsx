@@ -20,7 +20,7 @@ const T = {
       tagline: 'Détection des maladies du maïs et du manioc par intelligence artificielle, au service des agriculteurs.',
       navigation: 'Navigation', avert: 'Avertissement',
       avertText: "AgriScan est un outil d'aide à la décision. Il ne remplace pas l'expertise d'un agronome ou d'un service de protection des végétaux. Respectez les doses homologuées pour tout traitement.",
-      rights: 'Tous droits réservés', madeWith: "Fait avec ❤ pour l'agriculture africaine",
+      rights: 'Tous droits réservés',
     },
     home: {
       badge: 'Diagnostic des cultures par IA — Maïs & Manioc',
@@ -103,7 +103,7 @@ const T = {
       tagline: 'AI-powered detection of maize and cassava diseases, serving farmers.',
       navigation: 'Navigation', avert: 'Disclaimer',
       avertText: 'AgriScan is a decision-support tool. It does not replace the expertise of an agronomist or a plant-protection service. Follow approved doses for any treatment.',
-      rights: 'All rights reserved', madeWith: 'Made with ❤ for African agriculture',
+      rights: 'All rights reserved',
     },
     home: {
       badge: 'AI Crop Diagnosis — Maize & Cassava',
@@ -186,7 +186,7 @@ const T = {
       tagline: 'كشف أمراض الذرة والمنيهوت بالذكاء الاصطناعي، في خدمة المزارعين.',
       navigation: 'التنقّل', avert: 'تنويه',
       avertText: 'AgriScan أداة لدعم القرار. لا تُغني عن خبرة مهندس زراعي أو جهة وقاية النباتات. التزم بالجرعات المعتمدة لأي معالجة.',
-      rights: 'جميع الحقوق محفوظة', madeWith: 'صُنع بحب ❤ للزراعة الإفريقية',
+      rights: 'جميع الحقوق محفوظة',
     },
     home: {
       badge: 'تشخيص المحاصيل بالذكاء الاصطناعي — الذرة والمنيهوت',

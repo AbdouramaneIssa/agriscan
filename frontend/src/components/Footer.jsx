@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { Leaf, Heart } from 'lucide-react'
+import { Leaf } from 'lucide-react'
 import { useLang } from '../i18n'
 
 export default function Footer() {
@@ -39,7 +39,6 @@ export default function Footer() {
         </div>
         <div className="border-t border-leaf-800 mt-10 pt-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-sm text-leaf-300/70">
           <span>© {new Date().getFullYear()} AgriScan — {t('footer.rights')}</span>
-          <span className="flex items-center gap-1">{t('footer.madeWith')}</span>
         </div>
       </div>
     </footer>
