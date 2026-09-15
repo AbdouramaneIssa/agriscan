@@ -15,14 +15,17 @@ function LanguageSwitcher({ mobile = false, dark = false }) {
   const courante = LANGUES.find(l => l.code === lang)
 
   useEffect(() => {
-    const onClick = e => { if (ref.current && !ref.current.contains(e.target)) setOpen(false) }
-    document.addEventListener('mousedown', onClick)
-    return () => document.removeEventListener('mousedown', onClick)
+    // pointerdown couvre la souris ET le tactile (iOS n'émet pas toujours mousedown)
+    const onPointer = e => { if (ref.current && !ref.current.contains(e.target)) setOpen(false) }
+    document.addEventListener('pointerdown', onPointer)
+    return () => document.removeEventListener('pointerdown', onPointer)
   }, [])
+
+  const choisir = code => { setLang(code); setOpen(false) }
 
   return (
     <div className="relative" ref={ref}>
-      <button onClick={() => setOpen(o => !o)}
+      <button onClick={() => setOpen(o => !o)} aria-expanded={open}
         className={`flex items-center gap-2 rounded-xl border transition font-medium
           ${dark
             ? 'border-white/20 text-white hover:border-white/40 hover:bg-white/10'
@@ -37,14 +40,32 @@ function LanguageSwitcher({ mobile = false, dark = false }) {
       </button>
 
       <AnimatePresence>
-        {open && (
-          <motion.div initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}
-            className={`absolute z-50 mt-2 w-44 bg-white rounded-xl border border-slate-200 shadow-lg overflow-hidden ${mobile ? 'left-0' : 'right-0'}`}>
+        {open && (mobile ? (
+          /* Mobile : liste dans le flux du menu. Une liste en position absolue serait
+             coupée par l'overflow-hidden du menu burger, donc impossible à toucher. */
+          <motion.div key="langues-mobile"
+            initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }}
+            className="overflow-hidden">
+            <div className="mt-2 flex flex-col gap-1 rounded-xl bg-white/10 p-1">
+              {LANGUES.map(l => (
+                <button key={l.code} onClick={() => choisir(l.code)}
+                  className={`w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition text-left
+                    ${l.code === lang ? 'bg-white text-leaf-800 font-semibold' : 'text-white hover:bg-white/10'}`}>
+                  <Flag code={l.code} />
+                  <span className="flex-1">{l.nom}</span>
+                  {l.code === lang && <Check size={16} className="text-leaf-600" />}
+                </button>
+              ))}
+            </div>
+          </motion.div>
+        ) : (
+          <motion.div key="langues" initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}
+            className="absolute right-0 z-50 mt-2 w-44 bg-white rounded-xl border border-slate-200 shadow-lg overflow-hidden">
             <div className="px-3 py-2 border-b border-slate-100 flex items-center gap-2 text-xs font-semibold text-slate-400 uppercase tracking-wide">
               <Globe size={13} /> Langue
             </div>
             {LANGUES.map(l => (
-              <button key={l.code} onClick={() => { setLang(l.code); setOpen(false) }}
+              <button key={l.code} onClick={() => choisir(l.code)}
                 className={`w-full flex items-center gap-3 px-3 py-2.5 text-sm transition text-left
                   ${l.code === lang ? 'bg-leaf-50 text-leaf-700 font-semibold' : 'text-slate-600 hover:bg-slate-50'}`}>
                 <Flag code={l.code} />
@@ -53,7 +74,7 @@ function LanguageSwitcher({ mobile = false, dark = false }) {
               </button>
             ))}
           </motion.div>
-        )}
+        ))}
       </AnimatePresence>
     </div>
   )
@@ -81,6 +102,11 @@ export default function Navbar() {
   }, [])
 
   useEffect(() => { setOpen(false) }, [location])
+
+  // Prévient le robot du chatbot : il se masque tant que le menu burger est ouvert
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('menuMobile', { detail: open }))
+  }, [open])
 
   useEffect(() => {
     const last = localStorage.getItem('lastVisitCommunaute')

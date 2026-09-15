@@ -14,6 +14,27 @@ const POSITIONS = [
   { bottom: 110, right: 24 },
 ]
 
+// Sur téléphone le robot reste dans le coin : en se promenant il masquait le contenu
+const POSITION_MOBILE = { bottom: 16, right: 12 }
+const MQ_MOBILE = '(max-width: 639px)'
+
+// Décale une position de la zone sûre (barre d'accueil de l'iPhone, encoche en paysage)
+const avecZoneSure = ({ bottom, right }) => ({
+  bottom: `calc(${bottom}px + env(safe-area-inset-bottom, 0px))`,
+  right:  `calc(${right}px + env(safe-area-inset-right, 0px))`,
+})
+
+function useEstMobile() {
+  const [mobile, setMobile] = useState(() => window.matchMedia(MQ_MOBILE).matches)
+  useEffect(() => {
+    const mq = window.matchMedia(MQ_MOBILE)
+    const onChange = e => setMobile(e.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+  return mobile
+}
+
 const BIENVENUE = "Bonjour 👋 Je suis AgriBot, votre conseiller agricole. Je peux vous aider sur les maladies du maïs et du manioc, la prévention et les bonnes pratiques. Comment puis-je vous aider ?"
 
 const BULLES = [
@@ -26,6 +47,7 @@ const BULLES = [
 
 export default function ChatbotWidget() {
   const { t } = useLang()
+  const estMobile               = useEstMobile()
   const [open, setOpen]         = useState(false)
   const [messages, setMessages] = useState([{ role: 'model', content: BIENVENUE }])
   const [input, setInput]       = useState('')
@@ -36,6 +58,7 @@ export default function ChatbotWidget() {
   const [marche, setMarche]     = useState(false)
   const [posIdx, setPosIdx]     = useState(0)
   const [bulleIdx, setBulleIdx] = useState(0)
+  const [menuOuvert, setMenuOuvert] = useState(false)
   const messagesRef             = useRef(null)
   const recognitionRef          = useRef(null)
 
@@ -46,14 +69,22 @@ export default function ChatbotWidget() {
   }, [open])
 
   useEffect(() => {
-    if (open) return
+    if (open || estMobile) return
     const id = setInterval(() => {
       setMarche(true)
       setPosIdx(p => (p + 1) % POSITIONS.length)
       setTimeout(() => setMarche(false), 1400)
     }, 11000)
     return () => clearInterval(id)
-  }, [open])
+  }, [open, estMobile])
+
+  // Sur téléphone le chat couvre tout l'écran : on bloque le défilement de la page dessous
+  useEffect(() => {
+    if (!(open && estMobile)) return
+    const avant = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => { document.body.style.overflow = avant }
+  }, [open, estMobile])
 
   useEffect(() => {
     const el = messagesRef.current
@@ -65,6 +96,13 @@ export default function ChatbotWidget() {
     const handler = () => { setOpen(true); setInclureContexte(true) }
     window.addEventListener('openChatbot', handler)
     return () => window.removeEventListener('openChatbot', handler)
+  }, [])
+
+  // Menu burger ouvert : le robot se masque pour ne pas chevaucher ses boutons
+  useEffect(() => {
+    const handler = e => setMenuOuvert(Boolean(e.detail))
+    window.addEventListener('menuMobile', handler)
+    return () => window.removeEventListener('menuMobile', handler)
   }, [])
 
   const contexteSession = () => {
@@ -113,10 +151,11 @@ export default function ChatbotWidget() {
 
   return (
     <>
-      {/* Robot mascotte */}
+      {/* Robot mascotte — sur téléphone, le chat ouvert a son propre bouton de fermeture */}
+      {!(open && estMobile) && !(menuOuvert && !open) && (
       <div
         className="robot-widget fixed z-50 flex flex-col items-end gap-1"
-        style={open ? { bottom: 24, right: 24 } : POSITIONS[posIdx]}>
+        style={avecZoneSure(open ? { bottom: 24, right: 24 } : estMobile ? POSITION_MOBILE : POSITIONS[posIdx])}>
 
         <AnimatePresence mode="wait">
           {!open && (
@@ -126,9 +165,9 @@ export default function ChatbotWidget() {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: -6, scale: 0.85 }}
               transition={{ duration: 0.35 }}
-              className="relative mr-2 max-w-[190px] bg-white text-slate-700 text-sm font-semibold px-4 py-2.5 rounded-2xl shadow-lg border border-slate-100">
+              className="relative mr-2 max-w-[150px] sm:max-w-[190px] bg-white text-slate-700 text-xs sm:text-sm font-semibold px-3 py-2 sm:px-4 sm:py-2.5 rounded-2xl shadow-lg border border-slate-100">
               {BULLES[bulleIdx]}
-              <span className="absolute -bottom-1.5 right-7 w-3 h-3 bg-white border-r border-b border-slate-100 rotate-45" />
+              <span className="absolute -bottom-1.5 right-5 sm:right-7 w-3 h-3 bg-white border-r border-b border-slate-100 rotate-45" />
             </motion.div>
           )}
         </AnimatePresence>
@@ -141,10 +180,11 @@ export default function ChatbotWidget() {
           className="bg-transparent border-0 p-0 cursor-pointer focus:outline-none">
           {open
             ? <span className="flex items-center justify-center w-14 h-14 rounded-full bg-leaf-600 text-white shadow-lg"><X size={24} /></span>
-            : <SvgRobot marche={marche} touched={touched} width={88} />
+            : <SvgRobot marche={marche} touched={touched} width={estMobile ? 64 : 88} />
           }
         </button>
       </div>
+      )}
 
       {/* Chat panel */}
       <AnimatePresence>
@@ -154,10 +194,10 @@ export default function ChatbotWidget() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 20, scale: 0.95 }}
             transition={{ type: 'spring', damping: 25, stiffness: 300 }}
-            className="fixed bottom-24 right-6 z-50 w-80 sm:w-96 h-[520px] bg-white rounded-2xl shadow-2xl border border-slate-200 flex flex-col overflow-hidden">
+            className="fixed z-[60] inset-0 h-[100dvh] w-full sm:inset-auto sm:bottom-24 sm:right-6 sm:w-96 sm:h-[520px] sm:max-h-[calc(100dvh-7rem)] bg-white sm:rounded-2xl shadow-2xl sm:border border-slate-200 flex flex-col overflow-hidden">
 
             {/* Header */}
-            <div className="bg-gradient-to-r from-leaf-700 to-leaf-600 p-4 flex items-center justify-between">
+            <div className="bg-gradient-to-r from-leaf-700 to-leaf-600 p-4 pt-[max(1rem,env(safe-area-inset-top))] flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 bg-white/20 rounded-xl flex items-center justify-center">
                   <Bot size={18} className="text-white" />
@@ -168,11 +208,12 @@ export default function ChatbotWidget() {
                 </div>
               </div>
               <div className="flex items-center gap-1">
-                <button onClick={reset} className="p-1.5 hover:bg-white/10 rounded-lg transition text-white/80 hover:text-white" title="Réinitialiser">
-                  <RotateCcw size={15} />
+                <button onClick={reset} className="p-2 sm:p-1.5 hover:bg-white/10 rounded-lg transition text-white/80 hover:text-white" title="Réinitialiser">
+                  <RotateCcw size={estMobile ? 18 : 15} />
                 </button>
-                <button onClick={() => setOpen(false)} className="p-1.5 hover:bg-white/10 rounded-lg transition text-white/80 hover:text-white">
-                  <Minimize2 size={15} />
+                <button onClick={() => setOpen(false)} aria-label="Fermer le chat"
+                  className="p-2 sm:p-1.5 hover:bg-white/10 rounded-lg transition text-white/80 hover:text-white">
+                  {estMobile ? <X size={20} /> : <Minimize2 size={15} />}
                 </button>
               </div>
             </div>
@@ -230,7 +271,7 @@ export default function ChatbotWidget() {
             </div>
 
             {/* Input zone */}
-            <div className="p-3 border-t border-slate-100 bg-white">
+            <div className="p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-slate-100 bg-white">
               <div className="flex items-end gap-2 bg-slate-50 rounded-xl p-2 border border-slate-200 focus-within:border-leaf-400 transition">
                 <textarea
                   value={input}
@@ -238,7 +279,8 @@ export default function ChatbotWidget() {
                   onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); envoyer() } }}
                   placeholder={t('widget.inputPh')}
                   rows={1}
-                  className="flex-1 bg-transparent text-sm text-slate-700 resize-none outline-none placeholder-slate-400 leading-5 max-h-24"
+                  // 16 px minimum sur téléphone : en dessous, Safari iOS zoome sur le champ au focus
+                  className="flex-1 bg-transparent text-base sm:text-sm text-slate-700 resize-none outline-none placeholder-slate-400 leading-6 sm:leading-5 max-h-24"
                   style={{ minHeight: '20px' }}
                 />
                 <div className="flex gap-1">
